@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mic Check
+Comment=See why calls can't hear you, and fix it
+Comment[fr]=Voir pourquoi les appels ne vous entendent pas, et corriger
+Exec=miccheck
+Icon=miccheck
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+Keywords=microphone;mic;audio;meet;teams;call;mute;
+StartupWMClass=miccheck
