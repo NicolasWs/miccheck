@@ -8,11 +8,12 @@
 #include <cmath>
 
 namespace {
-// Anything above -66 dB is room noise at least; below that is a dead input.
-constexpr double kSilence = 0.0005;
+// Even a quiet room peaks above -50 dB on a working microphone; below that
+// the input is dead, though a DSP chain may add a little noise of its own.
+constexpr double kSilence = 0.003;
 // A voice clearly reaches -40 dB.
 constexpr double kVoice = 0.01;
-constexpr int kVerdictAfterMs = 3000;
+constexpr int kVerdictAfterMs = 4000;
 }
 
 Meter::Meter(QObject *parent) : QObject(parent) {

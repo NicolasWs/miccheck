@@ -278,6 +278,35 @@ ApplicationWindow {
                                 font.pixelSize: 13
                                 wrapMode: Text.Wrap
                             }
+                            Repeater {
+                                model: row.modelData.severity === "ok" ? [] : row.modelData.steps
+                                RowLayout {
+                                    required property string modelData
+                                    required property int index
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: index === 0 ? 6 : 0
+                                    spacing: 8
+                                    Rectangle {
+                                        Layout.alignment: Qt.AlignTop
+                                        Layout.preferredWidth: 18
+                                        Layout.preferredHeight: 18
+                                        radius: 9
+                                        color: "#2a2a30"
+                                        Label {
+                                            anchors.centerIn: parent
+                                            text: (index + 1).toLocaleString(Qt.locale(), 'f', 0)
+                                            font.pixelSize: 11
+                                            font.bold: true
+                                        }
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: modelData
+                                        font.pixelSize: 13
+                                        wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
                         }
 
                         ActionButton {

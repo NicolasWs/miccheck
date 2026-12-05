@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 
 #include <algorithm>
@@ -78,7 +79,7 @@ const QStringList restartAudio{"systemctl", "--user", "restart", "pipewire", "pi
 QVariantMap Finding::toVariant() const {
     static const char *names[] = {"ok", "info", "warning", "error"};
     return {{"id", id}, {"severity", names[severity]}, {"title", title}, {"detail", detail},
-            {"fixLabel", fixLabel}, {"fix", fix}, {"confirm", confirm}};
+            {"fixLabel", fixLabel}, {"fix", fix}, {"confirm", confirm}, {"steps", steps}};
 }
 
 Finding::Severity Diagnosis::worst() const {
@@ -164,25 +165,54 @@ QStringList Probe::offCaptureSwitches(const QString &contents) {
     return off;
 }
 
+// Keeps what the diagnosis needs from the whole graph: nodes in an error
+// state, streams waiting for a device that no longer exists, and how many
+// microphones each sound card actually has.
 QByteArray Probe::reducePipewireDump(const QByteArray &dump) {
-    QJsonArray errors;
-    for (const auto &value : QJsonDocument::fromJson(dump).array()) {
+    const QJsonArray objects = QJsonDocument::fromJson(dump).array();
+    QSet<QString> nodeNames;
+    QHash<int, QString> deviceNames;
+    for (const auto &value : objects) {
+        const QJsonObject object = value.toObject();
+        const QJsonObject props = object.value("info").toObject().value("props").toObject();
+        if (object.value("type").toString() == "PipeWire:Interface:Node")
+            nodeNames.insert(props.value("node.name").toString());
+        else if (object.value("type").toString() == "PipeWire:Interface:Device")
+            deviceNames.insert(object.value("id").toInt(), props.value("device.name").toString());
+    }
+
+    QJsonArray errors, missingTargets;
+    QJsonObject sourcesPerDevice;
+    for (const auto &name : deviceNames)
+        sourcesPerDevice.insert(name, 0);
+    for (const auto &value : objects) {
         const QJsonObject object = value.toObject();
         if (object.value("type").toString() != "PipeWire:Interface:Node")
             continue;
         const QJsonObject info = object.value("info").toObject();
         const QJsonObject props = info.value("props").toObject();
         const QString mediaClass = props.value("media.class").toString();
-        if (info.value("state").toString() != "error" ||
-            !(mediaClass.contains("Source") || mediaClass.contains("Stream/Input")))
-            continue;
-        errors.append(QJsonObject{
-            {"name", props.value("node.name")},
-            {"description", props.value("node.description").toString(props.value("node.name").toString())},
-            {"error", info.value("error")},
-        });
+        const QString name = props.value("node.name").toString();
+        const QString description = props.value("node.description").toString(name);
+
+        if (mediaClass == "Audio/Source") {
+            const QString device = deviceNames.value(props.value("device.id").toVariant().toInt());
+            if (!device.isEmpty())
+                sourcesPerDevice.insert(device, sourcesPerDevice.value(device).toInt() + 1);
+        }
+        const bool capture = mediaClass.contains("Source") || mediaClass.contains("Stream/Input");
+        if (capture && info.value("state").toString() == "error")
+            errors.append(QJsonObject{{"name", name}, {"description", description}, {"error", info.value("error")}});
+        // A filter chain (echo cancellation, Asahi's speaker-mic DSP) pinned
+        // to a device that vanished records silence without any error.
+        const QString target = props.value("target.object").toString();
+        if (mediaClass.startsWith("Stream/Input/Audio") && !target.isEmpty() && !target.at(0).isDigit() &&
+            !nodeNames.contains(target))
+            missingTargets.append(QJsonObject{{"name", name}, {"description", description}, {"target", target}});
     }
-    return QJsonDocument(errors).toJson(QJsonDocument::Compact);
+    return QJsonDocument(QJsonObject{{"errors", errors}, {"missingTargets", missingTargets},
+                                     {"sourcesPerDevice", sourcesPerDevice}})
+        .toJson(QJsonDocument::Compact);
 }
 
 Snapshot Probe::collect(const QString &procRoot, const QString &configRoot) {
@@ -199,7 +229,7 @@ Snapshot Probe::collect(const QString &procRoot, const QString &configRoot) {
     snapshot.cards = run("pactl", {"-f", "json", "list", "cards"}).out;
     const auto dump = run("pw-dump", {});
     if (dump.ok)
-        snapshot.pipewireErrors = reducePipewireDump(dump.out);
+        snapshot.pipewire = reducePipewireDump(dump.out);
     snapshot.alsaCaptures = readAlsaCaptures(procRoot);
 
     const QDir asound(procRoot + "/asound");
@@ -346,13 +376,35 @@ Diagnosis Probe::diagnose(const Snapshot &snapshot, qint64 selfPid) {
                                         {"pactl", "set-source-mute", mic.value("name").toString(), "0"}};
     }
 
-    // Card profiles: Bluetooth headsets in music mode, cards switched off.
+    const QJsonObject pipewire = QJsonDocument::fromJson(snapshot.pipewire).object();
+    const QJsonObject sourcesPerDevice = pipewire.value("sourcesPerDevice").toObject();
+    const QStringList stuckSteps{
+        tr("Click Restart audio and wait a few seconds."),
+        tr("If this is still here, the sound driver itself is stuck: save your work and restart the computer."),
+        tr("Then run the sound test again (Space)."),
+    };
+
+    // Card profiles: Bluetooth headsets in music mode, cards switched off,
+    // and cards whose profile promises a microphone PipeWire never made.
+    bool hardwareMissing = false;
     for (const auto &value : QJsonDocument::fromJson(snapshot.cards).array()) {
         const QJsonObject card = value.toObject();
         const QJsonObject profiles = card.value("profiles").toObject();
         const QString active = card.value("active_profile").toString();
-        if (profiles.value(active).toObject().value("sources").toInt() > 0)
+        const QString cardName = card.value("name").toString();
+        if (profiles.value(active).toObject().value("sources").toInt() > 0) {
+            if (sourcesPerDevice.contains(cardName) && sourcesPerDevice.value(cardName).toInt() == 0) {
+                hardwareMissing = true;
+                const QString description = card.value("properties").toObject().value("device.description")
+                                                .toString(cardName);
+                findings << Finding{"vanished:" + cardName, Finding::Error,
+                                    tr("The microphone of %1 has disappeared").arg(description),
+                                    tr("The sound card is there, but its microphone could not be opened, so "
+                                       "everything recorded from it is silent."),
+                                    tr("Restart audio"), restartAudio, false, stuckSteps};
+            }
             continue;
+        }
         QString bestProfile;
         int bestPriority = -1;
         for (auto it = profiles.begin(); it != profiles.end(); ++it) {
@@ -393,9 +445,22 @@ Diagnosis Probe::diagnose(const Snapshot &snapshot, qint64 selfPid) {
                             tr("%1 has the microphone to itself").arg(command),
                             tr("Process %1 opened the %2 capture device directly, so PipeWire and your "
                                "browser can't use it.").arg(capture.pid).arg(capture.cardId),
-                            tr("Stop %1").arg(command), {"kill", QString::number(capture.pid)}, true};
+                            tr("Stop %1").arg(command), {"kill", QString::number(capture.pid)}, true,
+                            {tr("Quit %1 yourself, or click Stop.").arg(command),
+                             tr("Reload the call page, or leave and rejoin the call.")}};
     }
-    for (const auto &value : QJsonDocument::fromJson(snapshot.pipewireErrors).array()) {
+    for (const auto &value : pipewire.value("missingTargets").toArray()) {
+        const QJsonObject stream = value.toObject();
+        blocked = true;
+        if (hardwareMissing)
+            continue;  // Same cause, already explained above.
+        findings << Finding{"orphan:" + stream.value("name").toString(), Finding::Error,
+                            tr("%1 is waiting for a device that is gone").arg(stream.value("description").toString()),
+                            tr("It records from \"%1\", which no longer exists, so it only passes on silence.")
+                                .arg(stream.value("target").toString()),
+                            tr("Restart audio"), restartAudio, false, stuckSteps};
+    }
+    for (const auto &value : pipewire.value("errors").toArray()) {
         const QJsonObject node = value.toObject();
         blocked = true;
         findings << Finding{"node:" + node.value("name").toString(), Finding::Error,
@@ -442,8 +507,11 @@ Diagnosis Probe::diagnose(const Snapshot &snapshot, qint64 selfPid) {
             browserBlocked = true;
             findings << Finding{"browser:" + name, Finding::Warning,
                                 tr("%1 blocks the microphone on every site").arg(name),
-                                tr("Open its settings, then Privacy and security, Site settings, Microphone, "
-                                   "and allow sites to ask.")};
+                                tr("No site can ask for the microphone."),
+                                {}, {}, false,
+                                {tr("Open %1's settings.").arg(profile.browser),
+                                 tr("Go to Privacy and security, then Site settings, then Microphone."),
+                                 tr("Choose \"Sites can ask to use your microphone\", then reload the call page.")}};
         }
         const QJsonObject exceptions = settings.value("exceptions").toObject();
         for (auto it = exceptions.begin(); it != exceptions.end(); ++it) {
@@ -453,8 +521,11 @@ Diagnosis Probe::diagnose(const Snapshot &snapshot, qint64 selfPid) {
             const QString site = siteLabel(it.key());
             findings << Finding{"site:" + name + it.key(), Finding::Warning,
                                 tr("%1 blocks the microphone on %2").arg(name, site),
-                                tr("On %1, click the icon left of the address, allow the microphone, and "
-                                   "reload the page.").arg(site)};
+                                tr("The site can't ask for the microphone until you allow it."),
+                                {}, {}, false,
+                                {tr("Open %1 in %2.").arg(site, profile.browser),
+                                 tr("Click the icon left of the address."),
+                                 tr("Set Microphone to Allow, then reload the page.")}};
         }
     }
     if (!browserBlocked && !snapshot.browsers.isEmpty())

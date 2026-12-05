@@ -40,7 +40,7 @@ struct Snapshot {
     QByteArray sources;
     QByteArray sourceOutputs;
     QByteArray cards;
-    QByteArray pipewireErrors;  // reduced by reducePipewireDump()
+    QByteArray pipewire;  // reduced by reducePipewireDump()
     QList<AlsaCapture> alsaCaptures;
     QList<MixerCard> mixers;
     QList<BrowserProfile> browsers;
@@ -58,6 +58,7 @@ struct Finding {
     QString fixLabel = {};
     QStringList fix = {};
     bool confirm = false;
+    QStringList steps = {};  // what to do, in order, when one click is not enough
 
     QVariantMap toVariant() const;
 };

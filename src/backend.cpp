@@ -73,9 +73,14 @@ QList<Finding> Backend::meterFindings(bool running, bool heard, bool silent, con
                         tr("Restart audio"),
                         {"systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"}}};
     if (silent)
-        return {Finding{"signal", Finding::Error, tr("The microphone records only silence"),
-                        tr("Sound arrives as pure silence, which usually means a hardware mute: a mute key "
-                           "or switch on the laptop or headset, or the microphone disabled in the firmware.")}};
+        return {Finding{"signal", Finding::Error, tr("The microphone hears almost nothing"),
+                        tr("Everything above looks fine, but no sound arrives."),
+                        tr("Restart audio"),
+                        {"systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"}, false,
+                        {tr("Check for a mute key or switch on the laptop, the headset, or its cable."),
+                         tr("Pick another microphone above, if you have one, and test again."),
+                         tr("Click Restart audio, then test again."),
+                         tr("Still silent: save your work and restart the computer, which resets a stuck sound driver.")}}};
     if (heard)
         return {Finding{"signal", Finding::Ok, tr("Sound is coming through"),
                         tr("The test picked up your voice.")}};

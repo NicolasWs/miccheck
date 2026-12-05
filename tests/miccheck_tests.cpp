@@ -173,10 +173,43 @@ private slots:
                                              {"props", QJsonObject{{"media.class", "Audio/Sink"}, {"node.name", "hdmi"}}}}}},
         });
         auto snapshot = snapshotWith({source(1, "mic")}, "mic");
-        snapshot.pipewireErrors = Probe::reducePipewireDump(dump);
+        snapshot.pipewire = Probe::reducePipewireDump(dump);
         const auto diagnosis = Probe::diagnose(snapshot, 0);
         QVERIFY(find(diagnosis, "node:usb"));
         QVERIFY(!find(diagnosis, "node:hdmi"));
+    }
+
+    void vanishedMicrophoneIsFound()
+    {
+        // The card's profile has a microphone, the DSP records from it, but
+        // PipeWire has no node for it: the Asahi case where the driver is stuck.
+        const QByteArray dump = json(QJsonArray{
+            QJsonObject{{"type", "PipeWire:Interface:Device"}, {"id", 51},
+                        {"info", QJsonObject{{"props", QJsonObject{{"device.name", "alsa_card.aop"}}}}}},
+            QJsonObject{{"type", "PipeWire:Interface:Node"}, {"id", 45},
+                        {"info", QJsonObject{{"state", "idle"},
+                                             {"props", QJsonObject{{"media.class", "Stream/Input/Audio"},
+                                                                   {"node.name", "dsp"},
+                                                                   {"target.object", "RawMics"}}}}}},
+        });
+        auto snapshot = snapshotWith({source(1, "mic", false, 80, {}, {})}, "mic");
+        snapshot.pipewire = Probe::reducePipewireDump(dump);
+        snapshot.cards = json(QJsonArray{QJsonObject{
+            {"name", "alsa_card.aop"}, {"active_profile", "HiFi"},
+            {"properties", QJsonObject{{"device.description", "Built-in Audio"}}},
+            {"profiles", QJsonObject{{"HiFi", QJsonObject{{"sources", 1}, {"available", true}}}}},
+        }});
+        auto diagnosis = Probe::diagnose(snapshot, 0);
+        const auto *vanished = find(diagnosis, "vanished:alsa_card.aop");
+        QVERIFY(vanished);
+        QCOMPARE(vanished->steps.size(), 3);
+        QVERIFY(!find(diagnosis, "orphan:dsp"));  // same cause, told once
+        QVERIFY(!find(diagnosis, "access"));
+
+        // Without the card, the orphaned stream still gives it away.
+        snapshot.cards = "[]";
+        diagnosis = Probe::diagnose(snapshot, 0);
+        QVERIFY(find(diagnosis, "orphan:dsp"));
     }
 
     void mutedStreamsAndRecorders()
