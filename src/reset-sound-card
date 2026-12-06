@@ -1,0 +1,37 @@
+#!/bin/sh
+# Detaches a sound card's kernel driver and attaches it again, which brings
+# back a microphone the driver has stopped serving ("Device or resource busy"
+# with nothing holding it) without restarting the computer. Runs as root
+# through pkexec, so it takes only a card number and checks it.
+set -eu
+
+card="${1:-}"
+case "$card" in
+'' | *[!0-9]*)
+    echo "usage: reset-sound-card CARD_NUMBER" >&2
+    exit 2
+    ;;
+esac
+
+device="$(readlink -f "/sys/class/sound/card$card/device")"
+driver="$(readlink -f "$device/driver")"
+name="$(basename "$device")"
+if [ ! -w "$driver/unbind" ] || [ ! -w "$driver/bind" ]; then
+    echo "reset-sound-card: card $card has no driver that can be reset" >&2
+    exit 1
+fi
+
+echo "$name" >"$driver/unbind"
+sleep 1
+echo "$name" >"$driver/bind"
+
+# The card comes back under a new number; wait until it is registered.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ls "$device/sound" 2>/dev/null | grep -q '^card'; then
+        echo "reset-sound-card: $name is back"
+        exit 0
+    fi
+    sleep 0.5
+done
+echo "reset-sound-card: $name did not come back" >&2
+exit 1
