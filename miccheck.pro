@@ -9,6 +9,7 @@ HEADERS += \
     src/cli.h \
     src/meter.h \
     src/probe.h \
+    src/speakertest.h \
     src/theme.h \
     src/translator.h
 
@@ -17,7 +18,9 @@ SOURCES += \
     src/backend.cpp \
     src/cli.cpp \
     src/meter.cpp \
+    src/output.cpp \
     src/probe.cpp \
+    src/speakertest.cpp \
     src/theme.cpp \
     src/translator.cpp
 

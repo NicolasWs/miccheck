@@ -40,13 +40,27 @@ ApplicationWindow {
         }
     }
 
-    readonly property int fixableCount: {
+    // 0: the microphone, 1: speakers and headphones.
+    property int page: 0
+    readonly property bool onOutput: page === 1
+    readonly property string pageStatus: onOutput ? backend.outputStatus : backend.status
+    readonly property var pageFindings: onOutput ? backend.outputFindings : backend.findings
+
+    function fixable(findings) {
         let count = 0
-        for (const f of backend.findings)
+        for (const f of findings)
             if ((f.severity === "error" || f.severity === "warning") && f.fix.length > 0
-                    && !f.confirm && f.fix[0] !== "systemctl")
+                    && !f.confirm && ["systemctl", "pkexec", "kill"].indexOf(f.fix[0]) < 0)
                 count++
         return count
+    }
+    readonly property int fixableCount: fixable(pageFindings)
+
+    function toggleTest() {
+        if (onOutput)
+            speakerTest.toggle()
+        else
+            meter.toggle()
     }
 
     property bool helpVisible: false
@@ -54,8 +68,12 @@ ApplicationWindow {
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = !win.helpVisible }
     Shortcut { sequence: "Esc"; context: Qt.ApplicationShortcut; enabled: win.helpVisible; onActivated: win.helpVisible = false }
     Shortcut { sequence: "Q"; context: Qt.ApplicationShortcut; onActivated: Qt.quit() }
-    Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; onActivated: meter.toggle() }
-    Shortcut { sequence: "F"; context: Qt.ApplicationShortcut; onActivated: backend.fixAll() }
+    Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; onActivated: win.toggleTest() }
+    Shortcut { sequence: "F"; context: Qt.ApplicationShortcut; onActivated: backend.fixAll(win.onOutput ? "output" : "input") }
+    Shortcut { sequence: "1"; context: Qt.ApplicationShortcut; onActivated: win.page = 0 }
+    Shortcut { sequence: "2"; context: Qt.ApplicationShortcut; onActivated: win.page = 1 }
+    Shortcut { sequence: "Y"; context: Qt.ApplicationShortcut; enabled: speakerTest.asking; onActivated: speakerTest.answer(true) }
+    Shortcut { sequence: "N"; context: Qt.ApplicationShortcut; enabled: speakerTest.asking; onActivated: speakerTest.answer(false) }
     Shortcut { sequence: "R"; context: Qt.ApplicationShortcut; onActivated: backend.refresh() }
 
     // Right-to-left languages mirror the window; the Translator sets the
@@ -70,6 +88,51 @@ ApplicationWindow {
             anchors.margins: 24
             spacing: 18
 
+            // Microphone or sound output, each with the worst of its findings
+            Row {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [
+                        { label: qsTr("Microphone"), status: backend.status },
+                        { label: qsTr("Speakers"), status: backend.outputStatus }
+                    ]
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+                        readonly property bool current: win.page === index
+                        width: tabRow.implicitWidth + 28
+                        height: 34
+                        radius: Math.min(17, theme.radius * 2)
+                        color: current ? "#26262b" : tabMouse.containsMouse ? "#1d1d21" : "transparent"
+                        border.width: current ? 1 : 0
+                        border.color: "#3a3a42"
+                        Row {
+                            id: tabRow
+                            anchors.centerIn: parent
+                            spacing: 8
+                            Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 8; height: 8; radius: 4
+                                color: modelData.status === "checking" ? win.mutedText : win.severityColor(modelData.status)
+                            }
+                            Label {
+                                text: modelData.label
+                                font.bold: current
+                                color: current ? "white" : win.mutedText
+                            }
+                        }
+                        MouseArea {
+                            id: tabMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: win.page = index
+                        }
+                    }
+                }
+            }
+
             // Verdict
             RowLayout {
                 Layout.fillWidth: true
@@ -79,11 +142,11 @@ ApplicationWindow {
                     Layout.preferredWidth: 56
                     Layout.preferredHeight: 56
                     radius: 28
-                    color: Qt.alpha(backend.status === "checking" ? win.mutedText : win.severityColor(backend.status), 0.18)
+                    color: Qt.alpha(win.pageStatus === "checking" ? win.mutedText : win.severityColor(win.pageStatus), 0.18)
                     Text {
                         anchors.centerIn: parent
-                        text: backend.status === "checking" ? "…" : win.severityMark(backend.status)
-                        color: backend.status === "checking" ? win.mutedText : win.severityColor(backend.status)
+                        text: win.pageStatus === "checking" ? "…" : win.severityMark(win.pageStatus)
+                        color: win.pageStatus === "checking" ? win.mutedText : win.severityColor(win.pageStatus)
                         font.pixelSize: 26
                         font.bold: true
                     }
@@ -94,17 +157,21 @@ ApplicationWindow {
                     spacing: 2
                     Label {
                         Layout.fillWidth: true
-                        text: backend.headline
+                        text: win.onOutput ? backend.outputHeadline : backend.headline
                         font.pixelSize: 22
                         font.bold: true
                         wrapMode: Text.Wrap
                     }
                     Label {
                         Layout.fillWidth: true
-                        text: backend.status === "ok"
-                              ? qsTr("Nothing on this computer stops calls from hearing you.")
-                              : backend.status === "checking" ? ""
-                              : qsTr("Fix the items below, then rejoin the call or reload its page.")
+                        text: win.pageStatus === "checking" ? ""
+                              : win.onOutput
+                                ? (win.pageStatus === "ok"
+                                   ? qsTr("Nothing on this computer stops you from hearing calls.")
+                                   : qsTr("Fix the items below, then play the test sound again."))
+                                : (win.pageStatus === "ok"
+                                   ? qsTr("Nothing on this computer stops calls from hearing you.")
+                                   : qsTr("Fix the items below, then rejoin the call or reload its page."))
                         color: win.mutedText
                         wrapMode: Text.Wrap
                     }
@@ -114,12 +181,13 @@ ApplicationWindow {
                     visible: win.fixableCount > 0
                     primary: true
                     text: qsTr("Fix all")
-                    onClicked: backend.fixAll()
+                    onClicked: backend.fixAll(win.onOutput ? "output" : "input")
                 }
             }
 
             // Default microphone and live level
             Rectangle {
+                visible: !win.onOutput
                 Layout.fillWidth: true
                 Layout.preferredHeight: micColumn.implicitHeight + 32
                 color: win.panel
@@ -180,11 +248,122 @@ ApplicationWindow {
                         }
                     }
 
+                    // Always says what the test is doing, so a click never looks ignored.
                     Label {
                         Layout.fillWidth: true
-                        visible: !meter.running && !meter.heard && !meter.silent && meter.error === ""
-                        text: qsTr("Press Space and say something to check that sound comes through.")
-                        color: win.mutedText
+                        text: meter.error !== "" ? meter.error
+                              : meter.silent ? qsTr("No sound arrives from this microphone.")
+                              : meter.heard ? qsTr("Sound is coming through.")
+                              : meter.running ? qsTr("Listening… say something.")
+                              : qsTr("Press Space and say something to check that sound comes through.")
+                        color: meter.error !== "" || meter.silent ? win.errorColor
+                               : meter.heard ? win.okColor : win.mutedText
+                        font.pixelSize: 13
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+
+            // Default output and the speaker test
+            Rectangle {
+                visible: win.onOutput
+                Layout.fillWidth: true
+                Layout.preferredHeight: outColumn.implicitHeight + 32
+                color: win.panel
+                radius: theme.radius
+
+                ColumnLayout {
+                    id: outColumn
+                    anchors.fill: parent
+                    anchors.margins: 16
+                    spacing: 12
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Label {
+                            text: qsTr("Output")
+                            color: win.mutedText
+                        }
+                        ComboBox {
+                            Layout.fillWidth: true
+                            model: backend.sinks
+                            textRole: "description"
+                            valueRole: "name"
+                            currentIndex: {
+                                for (let i = 0; i < backend.sinks.length; ++i)
+                                    if (backend.sinks[i].isDefault)
+                                        return i
+                                return -1
+                            }
+                            displayText: currentIndex < 0 ? qsTr("None") : currentText
+                            onActivated: index => backend.setDefaultSink(backend.sinks[index].name)
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        // Which speaker should be sounding right now
+                        Repeater {
+                            model: speakerTest.stereo ? [["left", qsTr("Left")], ["right", qsTr("Right")]]
+                                                      : [["left", qsTr("Mono")]]
+                            Rectangle {
+                                required property var modelData
+                                readonly property bool active: speakerTest.running
+                                    && (speakerTest.side === modelData[0] || !speakerTest.stereo)
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 28
+                                radius: Math.min(6, theme.radius)
+                                color: active ? Qt.alpha(theme.accent, 0.25) : "#26262b"
+                                border.width: active ? 1 : 0
+                                border.color: theme.accent
+                                Behavior on color { ColorAnimation { duration: 120 } }
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: modelData[1]
+                                    font.bold: parent.active
+                                    color: parent.active ? "white" : win.mutedText
+                                }
+                            }
+                        }
+
+                        ActionButton {
+                            primary: speakerTest.running
+                            text: speakerTest.running ? qsTr("Stop") : qsTr("Play test sound")
+                            onClicked: speakerTest.toggle()
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: speakerTest.asking
+                        spacing: 12
+                        Label {
+                            Layout.fillWidth: true
+                            text: speakerTest.stereo
+                                  ? qsTr("Did you hear the chime on both sides?")
+                                  : qsTr("Did you hear the chime?")
+                            font.bold: true
+                            wrapMode: Text.Wrap
+                        }
+                        ActionButton { primary: true; text: qsTr("Yes (Y)"); onClicked: speakerTest.answer(true) }
+                        ActionButton { text: qsTr("No (N)"); onClicked: speakerTest.answer(false) }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: !speakerTest.asking
+                        text: speakerTest.error !== "" ? speakerTest.error
+                              : speakerTest.running ? qsTr("Playing… listen for a chime.")
+                              : speakerTest.result === "stalled" ? qsTr("The sound never left the computer.")
+                              : speakerTest.result === "heard" ? qsTr("Sound is coming out.")
+                              : speakerTest.result === "notHeard" ? qsTr("You didn't hear the test sound.")
+                              : qsTr("Press Space to play a chime, first on the left, then on the right.")
+                        color: speakerTest.error !== "" || speakerTest.result === "stalled"
+                               || speakerTest.result === "notHeard" ? win.errorColor
+                               : speakerTest.result === "heard" ? win.okColor : win.mutedText
                         font.pixelSize: 13
                         wrapMode: Text.Wrap
                     }
@@ -198,7 +377,7 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 clip: true
                 spacing: 8
-                model: backend.findings
+                model: win.pageFindings
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar {}
 
@@ -208,22 +387,25 @@ ApplicationWindow {
                     ColumnLayout {
                         id: recorderColumn
                         width: parent.width
-                        visible: backend.recorders.length > 0
+                        visible: (win.onOutput ? backend.players : backend.recorders).length > 0
                         spacing: 4
                         Label {
-                            text: qsTr("Recording now")
+                            text: win.onOutput ? qsTr("Playing now") : qsTr("Recording now")
                             color: win.mutedText
                             font.pixelSize: 13
                             font.bold: true
                         }
                         Repeater {
-                            model: backend.recorders
+                            model: win.onOutput ? backend.players : backend.recorders
                             Label {
                                 required property var modelData
                                 Layout.fillWidth: true
                                 elide: Text.ElideRight
-                                text: (modelData.paused ? qsTr("%1 from %2 (paused)") : qsTr("%1 from %2"))
-                                          .arg(modelData.application).arg(modelData.source)
+                                text: modelData.sink !== undefined
+                                      ? (modelData.paused ? qsTr("%1 to %2 (paused)") : qsTr("%1 to %2"))
+                                            .arg(modelData.application).arg(modelData.sink)
+                                      : (modelData.paused ? qsTr("%1 from %2 (paused)") : qsTr("%1 from %2"))
+                                            .arg(modelData.application).arg(modelData.source)
                                 color: modelData.muted ? win.errorColor : "white"
                             }
                         }
@@ -360,6 +542,8 @@ ApplicationWindow {
                     Repeater {
                         model: [
                             ["Space", qsTr("Start or stop the sound test")],
+                            ["1  2", qsTr("Microphone or speakers")],
+                            ["Y  N", qsTr("Answer whether you heard the chime")],
                             ["F", qsTr("Fix everything that can be fixed safely")],
                             ["R", qsTr("Check again")],
                             ["?", qsTr("Show or hide shortcuts")],
@@ -383,6 +567,8 @@ ApplicationWindow {
                     Repeater {
                         model: [
                             qsTr("Start or stop the sound test"),
+                            qsTr("Microphone or speakers"),
+                            qsTr("Answer whether you heard the chime"),
                             qsTr("Fix everything that can be fixed safely"),
                             qsTr("Check again"),
                             qsTr("Show or hide shortcuts"),

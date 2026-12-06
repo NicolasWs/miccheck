@@ -9,6 +9,7 @@
 #include "backend.h"
 #include "meter.h"
 #include "probe.h"
+#include "speakertest.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -47,7 +48,59 @@ const Finding *find(const Diagnosis &diagnosis, const QString &id) {
     for (const auto &finding : diagnosis.findings)
         if (finding.id == id)
             return &finding;
+    for (const auto &finding : diagnosis.outputFindings)
+        if (finding.id == id)
+            return &finding;
     return nullptr;
+}
+
+QJsonObject sink(int index, const QString &name, bool mute = false, int volume = 60, const QJsonArray &ports = {},
+                 const QString &activePort = {}, const QJsonObject &extra = {}) {
+    QJsonObject properties{{"device.api", "alsa"}};
+    for (auto it = extra.begin(); it != extra.end(); ++it)
+        properties.insert(it.key(), it.value());
+    return {
+        {"index", index},
+        {"name", name},
+        {"description", name + " desc"},
+        {"mute", mute},
+        {"volume", QJsonObject{{"front-left", QJsonObject{{"value_percent", QString("%1%").arg(volume)}}}}},
+        {"properties", properties},
+        {"ports", ports},
+        {"active_port", activePort.isEmpty() ? QJsonValue() : QJsonValue(activePort)},
+    };
+}
+
+Snapshot outputSnapshot(const QJsonArray &sinks, const QString &defaultSink) {
+    auto snapshot = snapshotWith({source(1, "mic")}, "mic");
+    snapshot.sinks = json(sinks);
+    snapshot.defaultSink = defaultSink;
+    snapshot.sinkInputs = "[]";
+    return snapshot;
+}
+
+// The Asahi speaker DSP: a sink and an output stream in one link group,
+// pinned to the raw speaker device.
+QByteArray speakerDspDump(bool rawSpeakersPresent) {
+    QJsonArray objects{
+        QJsonObject{{"type", "PipeWire:Interface:Node"},
+                    {"info", QJsonObject{{"state", "suspended"},
+                                         {"props", QJsonObject{{"media.class", "Audio/Sink"},
+                                                               {"node.name", "audio_effect.j293-convolver"},
+                                                               {"node.link-group", "filter-chain-1"}}}}}},
+        QJsonObject{{"type", "PipeWire:Interface:Node"},
+                    {"info", QJsonObject{{"state", "suspended"},
+                                         {"props", QJsonObject{{"media.class", "Stream/Output/Audio"},
+                                                               {"node.name", "effect_output.j293-convolver"},
+                                                               {"node.link-group", "filter-chain-1"},
+                                                               {"target.object", "alsa_output.platform-sound.RawSpeakers"}}}}}},
+    };
+    if (rawSpeakersPresent)
+        objects.append(QJsonObject{{"type", "PipeWire:Interface:Node"},
+                                   {"info", QJsonObject{{"state", "suspended"},
+                                                        {"props", QJsonObject{{"media.class", "Audio/Sink"},
+                                                                              {"node.name", "alsa_output.platform-sound.RawSpeakers"}}}}}});
+    return json(objects);
 }
 
 } // namespace
@@ -282,6 +335,248 @@ private slots:
         QCOMPARE(Backend::meterFindings(true, false, true, {}).first().severity, Finding::Error);
         QCOMPARE(Backend::meterFindings(true, true, false, {}).first().severity, Finding::Ok);
         QCOMPARE(Backend::meterFindings(false, false, false, "busy").first().severity, Finding::Error);
+    }
+
+    void healthyOutputIsOk()
+    {
+        const auto diagnosis = Probe::diagnose(outputSnapshot({sink(1, "speakers")}, "speakers"), 0);
+        QCOMPARE(diagnosis.worstOutput(), Finding::Ok);
+        QCOMPARE(diagnosis.defaultSink, QString("speakers"));
+        QCOMPARE(diagnosis.sinks.size(), 1);
+        QVERIFY(find(diagnosis, "out-access"));
+    }
+
+    void unreachableServerBreaksOutputToo()
+    {
+        Snapshot snapshot;
+        const auto diagnosis = Probe::diagnose(snapshot, 0);
+        QCOMPARE(diagnosis.worstOutput(), Finding::Error);
+        QCOMPARE(find(diagnosis, "out-server")->fix.first(), QString("systemctl"));
+    }
+
+    void mutedAndQuietOutput()
+    {
+        const auto muted = Probe::diagnose(outputSnapshot({sink(1, "speakers", true)}, "speakers"), 0);
+        QCOMPARE(find(muted, "out-mute")->fix, QStringList({"pactl", "set-sink-mute", "speakers", "0"}));
+        QCOMPARE(find(Probe::diagnose(outputSnapshot({sink(1, "speakers", false, 0)}, "speakers"), 0), "out-volume")
+                     ->severity, Finding::Error);
+        const auto quiet = Probe::diagnose(outputSnapshot({sink(1, "speakers", false, 10)}, "speakers"), 0);
+        const auto *low = find(quiet, "out-volume");
+        QCOMPARE(low->severity, Finding::Warning);
+        QCOMPARE(low->fix.last(), QString("50%"));
+    }
+
+    void noDefaultOutputPicksOne()
+    {
+        const auto diagnosis = Probe::diagnose(outputSnapshot({sink(1, "auto_null"), sink(2, "speakers")}, "auto_null"), 0);
+        const auto *device = find(diagnosis, "out-device");
+        QCOMPARE(device->severity, Finding::Error);
+        QCOMPARE(device->fix, QStringList({"pactl", "set-default-sink", "speakers"}));
+        QCOMPARE(diagnosis.sinks.size(), 1);  // the null sink isn't a choice
+    }
+
+    void unpluggedHeadphonesSwitchToSpeakers()
+    {
+        const QJsonArray ports{QJsonObject{{"name", "[Out] Headphones"}, {"availability", "not available"}}};
+        const auto diagnosis = Probe::diagnose(
+            outputSnapshot({sink(1, "headphones", false, 100, ports, "[Out] Headphones"), sink(2, "speakers")},
+                           "headphones"), 0);
+        const auto *port = find(diagnosis, "out-port");
+        QCOMPARE(port->severity, Finding::Error);
+        QCOMPARE(port->fix, QStringList({"pactl", "set-default-sink", "speakers"}));
+    }
+
+    void orphanedSpeakerDsp()
+    {
+        const QJsonObject group{{"node.link-group", "filter-chain-1"}};
+        const QJsonArray sinks{sink(1, "audio_effect.j293-convolver", false, 60, {}, {}, group), sink(2, "bt")};
+
+        auto snapshot = outputSnapshot(sinks, "audio_effect.j293-convolver");
+        snapshot.pipewire = Probe::reducePipewireDump(speakerDspDump(false));
+        auto diagnosis = Probe::diagnose(snapshot, 0);
+        const auto *orphan = find(diagnosis, "out-orphan:effect_output.j293-convolver");
+        QVERIFY(orphan);
+        QCOMPARE(orphan->severity, Finding::Error);
+        QCOMPARE(orphan->title, QString("audio_effect.j293-convolver desc plays into a device that is gone"));
+        QVERIFY(!find(diagnosis, "out-access"));
+
+        // Playing elsewhere, the dead speakers are only a warning.
+        snapshot.defaultSink = "bt";
+        diagnosis = Probe::diagnose(snapshot, 0);
+        QCOMPARE(find(diagnosis, "out-orphan:effect_output.j293-convolver")->severity, Finding::Warning);
+
+        // With the raw device back, all is well.
+        snapshot.pipewire = Probe::reducePipewireDump(speakerDspDump(true));
+        QVERIFY(!find(Probe::diagnose(snapshot, 0), "out-orphan:effect_output.j293-convolver"));
+    }
+
+    void rawSpeakersAreHiddenUnlessDefault()
+    {
+        const QJsonArray sinks{sink(1, "alsa_output.platform-sound.RawSpeakers"), sink(2, "dsp")};
+        QCOMPARE(Probe::diagnose(outputSnapshot(sinks, "dsp"), 0).sinks.size(), 1);
+        const auto diagnosis = Probe::diagnose(outputSnapshot(sinks, "alsa_output.platform-sound.RawSpeakers"), 0);
+        QCOMPARE(find(diagnosis, "out-device")->severity, Finding::Warning);
+        QCOMPARE(find(diagnosis, "out-device")->fix.last(), QString("dsp"));
+    }
+
+    void vanishedSpeakers()
+    {
+        const QByteArray dump = json(QJsonArray{
+            QJsonObject{{"type", "PipeWire:Interface:Device"}, {"id", 53},
+                        {"info", QJsonObject{{"props", QJsonObject{{"device.name", "alsa_card.platform-sound"}}}}}},
+        });
+        auto snapshot = outputSnapshot({sink(2, "bt")}, "bt");
+        snapshot.pipewire = Probe::reducePipewireDump(dump);
+        snapshot.cards = json(QJsonArray{QJsonObject{
+            {"name", "alsa_card.platform-sound"}, {"active_profile", "HiFi"},
+            {"properties", QJsonObject{{"device.description", "Built-in Audio"}}},
+            {"profiles", QJsonObject{{"HiFi", QJsonObject{{"sinks", 2}, {"sources", 0}, {"available", true}}}}},
+        }});
+        QCOMPARE(find(Probe::diagnose(snapshot, 0), "out-vanished:alsa_card.platform-sound")->severity, Finding::Error);
+    }
+
+    void bluetoothCallModeOffersMusicOnlyWhenIdle()
+    {
+        auto snapshot = outputSnapshot({sink(2, "bt")}, "bt");
+        QJsonObject btSource = source(5, "bt_in");
+        btSource.insert("properties", QJsonObject{{"device.api", "bluez5"}, {"device.name", "bluez_card.AA"}});
+        snapshot.sources = json(QJsonArray{source(1, "mic"), btSource});
+        snapshot.cards = json(QJsonArray{QJsonObject{
+            {"name", "bluez_card.AA"},
+            {"active_profile", "headset-head-unit"},
+            {"properties", QJsonObject{{"device.api", "bluez5"}, {"device.description", "Buds"}}},
+            {"profiles", QJsonObject{
+                {"a2dp-sink", QJsonObject{{"sources", 0}, {"sinks", 1}, {"priority", 40}, {"available", true}}},
+                {"headset-head-unit", QJsonObject{{"sources", 1}, {"sinks", 1}, {"priority", 30}, {"available", true}}},
+            }},
+        }});
+        const auto idle = Probe::diagnose(snapshot, 0);
+        const auto *mode = find(idle, "out-callmode:bluez_card.AA");
+        QCOMPARE(mode->severity, Finding::Info);
+        QCOMPARE(mode->fix, QStringList({"pactl", "set-card-profile", "bluez_card.AA", "a2dp-sink"}));
+
+        snapshot.sourceOutputs = json(QJsonArray{QJsonObject{{"index", 3}, {"source", 5}, {"mute", false},
+                                                             {"properties", QJsonObject{{"application.name", "Chromium"}}}}});
+        const auto inCall = Probe::diagnose(snapshot, 0);
+        QVERIFY(find(inCall, "out-callmode:bluez_card.AA")->fix.isEmpty());
+    }
+
+    void bluetoothSwitchedOffTurnsOnInMusicMode()
+    {
+        auto snapshot = outputSnapshot({sink(1, "speakers")}, "speakers");
+        snapshot.cards = json(QJsonArray{QJsonObject{
+            {"name", "bluez_card.AA"}, {"active_profile", "off"},
+            {"properties", QJsonObject{{"device.api", "bluez5"}, {"device.description", "Buds"}}},
+            {"profiles", QJsonObject{
+                {"off", QJsonObject{{"sources", 0}, {"sinks", 0}, {"priority", 0}}},
+                {"a2dp-sink", QJsonObject{{"sources", 0}, {"sinks", 1}, {"priority", 40}, {"available", true}}},
+                {"headset-head-unit", QJsonObject{{"sources", 1}, {"sinks", 1}, {"priority", 30}, {"available", true}}},
+            }},
+        }});
+        const auto diagnosis = Probe::diagnose(snapshot, 0);
+        QCOMPARE(find(diagnosis, "out-profile:bluez_card.AA")->fix.last(), QString("a2dp-sink"));
+    }
+
+    void bluetoothErrorsAreReported()
+    {
+        const QByteArray dump = json(QJsonArray{QJsonObject{
+            {"type", "PipeWire:Interface:Node"},
+            {"info", QJsonObject{{"state", "error"}, {"error", "Received error event"},
+                                 {"props", QJsonObject{{"media.class", "Audio/Sink"}, {"node.name", "bluez_output.AA.1"},
+                                                       {"node.description", "Buds"}}}}}}});
+        auto snapshot = outputSnapshot({sink(1, "bluez_output.AA.1")}, "bluez_output.AA.1");
+        snapshot.pipewire = Probe::reducePipewireDump(dump);
+        const auto diagnosis = Probe::diagnose(snapshot, 0);
+        const auto *node = find(diagnosis, "out-node:bluez_output.AA.1");
+        QCOMPARE(node->severity, Finding::Error);
+        QCOMPARE(node->steps.size(), 3);
+        QVERIFY(!find(diagnosis, "node:bluez_output.AA.1"));  // not a microphone problem
+    }
+
+    void speakerSafetyDaemon()
+    {
+        auto snapshot = outputSnapshot({sink(1, "speakers")}, "speakers");
+        snapshot.speakerSafety = "failed";
+        const auto *safety = find(Probe::diagnose(snapshot, 0), "out-safety");
+        QCOMPARE(safety->severity, Finding::Error);
+        QCOMPARE(safety->fix.first(), QString("pkexec"));
+        QVERIFY(!Backend::isSafeFix(*safety));
+        snapshot.speakerSafety = "active";
+        QVERIFY(!find(Probe::diagnose(snapshot, 0), "out-safety"));
+        snapshot.speakerSafety.clear();  // not an Asahi Mac
+        QVERIFY(!find(Probe::diagnose(snapshot, 0), "out-safety"));
+    }
+
+    void mutedPlayersAndFilterStreams()
+    {
+        auto snapshot = outputSnapshot({sink(1, "speakers")}, "speakers");
+        snapshot.sinkInputs = json(QJsonArray{
+            QJsonObject{{"index", 7}, {"sink", 1}, {"mute", true}, {"corked", false},
+                        {"volume", QJsonObject{{"mono", QJsonObject{{"value_percent", "100%"}}}}},
+                        {"properties", QJsonObject{{"application.name", "Firefox"}}}},
+            QJsonObject{{"index", 8}, {"sink", 1}, {"mute", false}, {"corked", false},
+                        {"volume", QJsonObject{{"mono", QJsonObject{{"value_percent", "0%"}}}}},
+                        {"properties", QJsonObject{{"application.name", "Spotify"}}}},
+            QJsonObject{{"index", 9}, {"sink", 1}, {"mute", true},
+                        {"properties", QJsonObject{{"node.link-group", "filter-chain-1"}}}},
+        });
+        const auto diagnosis = Probe::diagnose(snapshot, 0);
+        QCOMPARE(find(diagnosis, "out-stream:7")->fix, QStringList({"pactl", "set-sink-input-mute", "7", "0"}));
+        QCOMPARE(find(diagnosis, "out-stream:8")->fix.last(), QString("100%"));
+        QVERIFY(!find(diagnosis, "out-stream:9"));
+        QCOMPARE(diagnosis.players.size(), 2);
+        QCOMPARE(diagnosis.players.first().toMap().value("sink").toString(), QString("speakers desc"));
+    }
+
+    void masterSwitchOff()
+    {
+        const QString contents =
+            "Simple mixer control 'Master',0\n"
+            "  Capabilities: pvolume pswitch\n"
+            "  Front Left: Playback 40 [62%] [off]\n"
+            "Simple mixer control 'Speaker',0\n"
+            "  Capabilities: pswitch pswitch-joined\n"
+            "  Mono: Playback [off]\n";
+        QCOMPARE(Probe::offPlaybackSwitches(contents), QStringList({"Master"}));
+        QVERIFY(Probe::offPlaybackSwitches(QString(contents).replace("[off]", "[on]")).isEmpty());
+    }
+
+    void speakerVerdicts()
+    {
+        QVERIFY(Backend::speakerFindings(false, false, {}, {}).isEmpty());
+        QCOMPARE(Backend::speakerFindings(true, false, {}, {}).first().severity, Finding::Info);
+        QCOMPARE(Backend::speakerFindings(false, true, {}, {}).first().severity, Finding::Info);
+        QCOMPARE(Backend::speakerFindings(false, false, "heard", {}).first().severity, Finding::Ok);
+        QCOMPARE(Backend::speakerFindings(false, false, "notHeard", {}).first().steps.size(), 4);
+        QCOMPARE(Backend::speakerFindings(false, false, "stalled", {}).first().severity, Finding::Error);
+        QCOMPARE(Backend::speakerFindings(false, false, {}, "stuck").first().severity, Finding::Error);
+    }
+
+    void chimePlaysLeftThenRight()
+    {
+        QAudioFormat format;
+        format.setSampleRate(48000);
+        format.setChannelCount(2);
+        format.setSampleFormat(QAudioFormat::Float);
+        const QByteArray data = SpeakerTest::chime(format);
+        const int frames = 48000 * SpeakerTest::kSideMs / 1000;
+        QCOMPARE(data.size(), qsizetype(frames) * 2 * 2 * qsizetype(sizeof(float)));
+        const auto *samples = reinterpret_cast<const float *>(data.constData());
+        auto peak = [&](int from, int to, int channel) {
+            float most = 0;
+            for (int i = from; i < to; ++i)
+                most = std::max(most, std::fabs(samples[i * 2 + channel]));
+            return most;
+        };
+        QVERIFY(peak(0, frames, 0) > 0.1f);
+        QCOMPARE(peak(0, frames, 1), 0.0f);
+        QCOMPARE(peak(frames, 2 * frames, 0), 0.0f);
+        QVERIFY(peak(frames, 2 * frames, 1) > 0.1f);
+        QVERIFY(peak(0, 2 * frames, 0) < 0.25f);  // gentle on headphones
+
+        format.setChannelCount(1);
+        format.setSampleFormat(QAudioFormat::Int16);
+        QCOMPARE(SpeakerTest::chime(format).size(), qsizetype(frames) * 2 * 2);
     }
 
     void themeFallsBack()

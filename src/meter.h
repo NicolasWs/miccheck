@@ -45,6 +45,9 @@ signals:
 
 private:
     void read();
+    void tick();
+    bool open();
+    void close();
 
     QMediaDevices m_devices;
     QAudioSource *m_source = nullptr;
@@ -54,6 +57,8 @@ private:
     QTimer m_decay;
     double m_level = 0;
     double m_loudest = 0;
+    qint64 m_bytes = 0;
+    bool m_retried = false;
     bool m_heard = false;
     bool m_silent = false;
     QString m_error;

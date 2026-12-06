@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -40,6 +41,12 @@ struct Snapshot {
     QByteArray sources;
     QByteArray sourceOutputs;
     QByteArray cards;
+    QString defaultSink;
+    QByteArray sinks;
+    QByteArray sinkInputs;
+    // speakersafetyd's systemd state ("active", "failed", ...), empty where
+    // it isn't installed. Asahi Macs keep their speakers silent without it.
+    QString speakerSafety;
     QByteArray pipewire;  // reduced by reducePipewireDump()
     QList<AlsaCapture> alsaCaptures;
     QList<MixerCard> mixers;
@@ -70,7 +77,15 @@ struct Diagnosis {
     QString defaultSource;
     QString defaultDescription;
 
+    // The same, for what the computer plays.
+    QList<Finding> outputFindings;
+    QVariantList sinks;    // {name, description, isDefault, muted, volume}
+    QVariantList players;  // {application, sink, paused, muted}
+    QString defaultSink;
+    QString defaultSinkDescription;
+
     Finding::Severity worst() const;
+    Finding::Severity worstOutput() const;
 };
 
 class Probe {
@@ -83,8 +98,15 @@ public:
 
     static Diagnosis diagnose(const Snapshot &snapshot, qint64 selfPid);
 
+    // Speakers and headphones; diagnose() calls it, filling the output half.
+    static void diagnoseOutput(const Snapshot &snapshot, qint64 selfPid, Diagnosis &diagnosis);
+
     static QList<AlsaCapture> readAlsaCaptures(const QString &procRoot);
     static QList<BrowserProfile> readBrowsers(const QString &configRoot);
     static QStringList offCaptureSwitches(const QString &amixerContents);
+    static QStringList offPlaybackSwitches(const QString &amixerContents);
     static QByteArray reducePipewireDump(const QByteArray &dump);
+
+    static int volumePercent(const QJsonObject &volume);
+    static const QStringList restartAudio;
 };

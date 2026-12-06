@@ -49,13 +49,6 @@ QString readText(const QString &path) {
     return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
 }
 
-int volumePercent(const QJsonObject &volume) {
-    int highest = 0;
-    for (const auto &channel : volume)
-        highest = std::max(highest, channel.toObject().value("value_percent").toString().remove('%').toInt());
-    return highest;
-}
-
 // Processes that open capture devices on behalf of everyone else. Anything
 // else holding a capture substream keeps PipeWire, and so the browser, out.
 bool isAudioService(const QString &command) {
@@ -72,9 +65,16 @@ QString siteLabel(QString pattern) {
     return pattern;
 }
 
-const QStringList restartAudio{"systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"};
-
 } // namespace
+
+const QStringList Probe::restartAudio{"systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"};
+
+int Probe::volumePercent(const QJsonObject &volume) {
+    int highest = 0;
+    for (const auto &channel : volume)
+        highest = std::max(highest, channel.toObject().value("value_percent").toString().remove('%').toInt());
+    return highest;
+}
 
 QVariantMap Finding::toVariant() const {
     static const char *names[] = {"ok", "info", "warning", "error"};
@@ -82,12 +82,15 @@ QVariantMap Finding::toVariant() const {
             {"fixLabel", fixLabel}, {"fix", fix}, {"confirm", confirm}, {"steps", steps}};
 }
 
-Finding::Severity Diagnosis::worst() const {
+static Finding::Severity worstOf(const QList<Finding> &findings) {
     Finding::Severity worst = Finding::Ok;
     for (const auto &finding : findings)
         worst = std::max(worst, finding.severity);
     return worst;
 }
+
+Finding::Severity Diagnosis::worst() const { return worstOf(findings); }
+Finding::Severity Diagnosis::worstOutput() const { return worstOf(outputFindings); }
 
 QList<AlsaCapture> Probe::readAlsaCaptures(const QString &procRoot) {
     QList<AlsaCapture> captures;
@@ -148,6 +151,23 @@ QList<BrowserProfile> Probe::readBrowsers(const QString &configRoot) {
     return profiles;
 }
 
+QStringList Probe::offPlaybackSwitches(const QString &contents) {
+    // Only the card-wide Master switch: Speaker and Headphone switches are
+    // flipped by the jack detection as headphones come and go.
+    QStringList off;
+    for (const auto &block : contents.split("Simple mixer control ", Qt::SkipEmptyParts)) {
+        const QString name = block.section('\'', 1, 1);
+        if (name != "Master" || !block.contains("pswitch"))
+            continue;
+        for (const auto &line : block.split('\n'))
+            if (line.contains(": Playback") && line.contains("[off]")) {
+                off << name;
+                break;
+            }
+    }
+    return off;
+}
+
 QStringList Probe::offCaptureSwitches(const QString &contents) {
     // Only the card-wide Capture switch: per-input switches like "Headset Mic"
     // are turned off on purpose by PipeWire when another input is in use.
@@ -181,10 +201,12 @@ QByteArray Probe::reducePipewireDump(const QByteArray &dump) {
             deviceNames.insert(object.value("id").toInt(), props.value("device.name").toString());
     }
 
-    QJsonArray errors, missingTargets;
-    QJsonObject sourcesPerDevice;
-    for (const auto &name : deviceNames)
+    QJsonArray errors, missingTargets, outputErrors, missingOutputTargets;
+    QJsonObject sourcesPerDevice, sinksPerDevice;
+    for (const auto &name : deviceNames) {
         sourcesPerDevice.insert(name, 0);
+        sinksPerDevice.insert(name, 0);
+    }
     for (const auto &value : objects) {
         const QJsonObject object = value.toObject();
         if (object.value("type").toString() != "PipeWire:Interface:Node")
@@ -199,6 +221,10 @@ QByteArray Probe::reducePipewireDump(const QByteArray &dump) {
             const QString device = deviceNames.value(props.value("device.id").toVariant().toInt());
             if (!device.isEmpty())
                 sourcesPerDevice.insert(device, sourcesPerDevice.value(device).toInt() + 1);
+        } else if (mediaClass == "Audio/Sink") {
+            const QString device = deviceNames.value(props.value("device.id").toVariant().toInt());
+            if (!device.isEmpty())
+                sinksPerDevice.insert(device, sinksPerDevice.value(device).toInt() + 1);
         }
         const bool capture = mediaClass.contains("Source") || mediaClass.contains("Stream/Input");
         if (capture && info.value("state").toString() == "error")
@@ -209,9 +235,21 @@ QByteArray Probe::reducePipewireDump(const QByteArray &dump) {
         if (mediaClass.startsWith("Stream/Input/Audio") && !target.isEmpty() && !target.at(0).isDigit() &&
             !nodeNames.contains(target))
             missingTargets.append(QJsonObject{{"name", name}, {"description", description}, {"target", target}});
+
+        // The same on the way out: Asahi's speaker DSP plays into the raw
+        // speaker device, and when that one is gone the speakers are silent.
+        const bool playback = mediaClass.contains("Sink") || mediaClass.startsWith("Stream/Output/Audio");
+        if (playback && info.value("state").toString() == "error")
+            outputErrors.append(QJsonObject{{"name", name}, {"description", description}, {"error", info.value("error")}});
+        if (mediaClass.startsWith("Stream/Output/Audio") && !target.isEmpty() && !target.at(0).isDigit() &&
+            !nodeNames.contains(target))
+            missingOutputTargets.append(QJsonObject{{"name", name}, {"description", description}, {"target", target},
+                                                    {"group", props.value("node.link-group")}});
     }
     return QJsonDocument(QJsonObject{{"errors", errors}, {"missingTargets", missingTargets},
-                                     {"sourcesPerDevice", sourcesPerDevice}})
+                                     {"sourcesPerDevice", sourcesPerDevice}, {"outputErrors", outputErrors},
+                                     {"missingOutputTargets", missingOutputTargets},
+                                     {"sinksPerDevice", sinksPerDevice}})
         .toJson(QJsonDocument::Compact);
 }
 
@@ -227,6 +265,14 @@ Snapshot Probe::collect(const QString &procRoot, const QString &configRoot) {
     snapshot.sources = run("pactl", {"-f", "json", "list", "sources"}).out;
     snapshot.sourceOutputs = run("pactl", {"-f", "json", "list", "source-outputs"}).out;
     snapshot.cards = run("pactl", {"-f", "json", "list", "cards"}).out;
+    snapshot.defaultSink = QString::fromUtf8(run("pactl", {"get-default-sink"}).out).trimmed();
+    snapshot.sinks = run("pactl", {"-f", "json", "list", "sinks"}).out;
+    snapshot.sinkInputs = run("pactl", {"-f", "json", "list", "sink-inputs"}).out;
+    const auto safety = run("systemctl", {"show", "--property=LoadState,ActiveState", "speakersafetyd"});
+    if (safety.ok && safety.out.contains("LoadState=loaded")) {
+        static const QRegularExpression state("ActiveState=(\\S+)");
+        snapshot.speakerSafety = state.match(QString::fromUtf8(safety.out)).captured(1);
+    }
     const auto dump = run("pw-dump", {});
     if (dump.ok)
         snapshot.pipewire = reducePipewireDump(dump.out);
@@ -257,6 +303,7 @@ Diagnosis Probe::diagnose(const Snapshot &snapshot, qint64 selfPid) {
                                 ? tr("PipeWire is not running, so no application can use a microphone.")
                                 : snapshot.serverError,
                             tr("Restart audio"), restartAudio};
+        diagnoseOutput(snapshot, selfPid, diagnosis);
         return diagnosis;
     }
 
@@ -539,5 +586,6 @@ Diagnosis Probe::diagnose(const Snapshot &snapshot, qint64 selfPid) {
                                 tr("Switch on"),
                                 {"amixer", "-c", QString::number(mixer.index), "sset", control, "cap"}};
 
+    diagnoseOutput(snapshot, selfPid, diagnosis);
     return diagnosis;
 }

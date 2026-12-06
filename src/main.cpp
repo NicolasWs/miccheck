@@ -10,6 +10,7 @@
 #include "backend.h"
 #include "cli.h"
 #include "meter.h"
+#include "speakertest.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -47,7 +48,8 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     Meter meter;
-    Backend backend(&meter);
+    SpeakerTest speakerTest;
+    Backend backend(&meter, &speakerTest);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
@@ -56,6 +58,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("meter", &meter);
+    engine.rootContext()->setContextProperty("speakerTest", &speakerTest);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

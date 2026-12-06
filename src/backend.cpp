@@ -1,12 +1,43 @@
 #include "backend.h"
 
 #include "meter.h"
+#include "speakertest.h"
 
 #include <QCoreApplication>
 #include <QStandardPaths>
 #include <QtConcurrent/QtConcurrentRun>
 
-Backend::Backend(Meter *meter, QObject *parent) : QObject(parent), m_meter(meter) {
+namespace {
+
+QVariantList sorted(QList<Finding> findings) {
+    // Problems first, so the window opens on what needs doing.
+    std::stable_sort(findings.begin(), findings.end(),
+                     [](const Finding &a, const Finding &b) { return a.severity > b.severity; });
+    QVariantList list;
+    for (const auto &finding : findings)
+        list << finding.toVariant();
+    return list;
+}
+
+QString statusOf(const QList<Finding> &findings) {
+    Finding::Severity worst = Finding::Ok;
+    for (const auto &finding : findings)
+        worst = std::max(worst, finding.severity);
+    return worst == Finding::Error ? "error" : worst == Finding::Warning ? "warning" : "ok";
+}
+
+QString worstTitle(const QList<Finding> &findings) {
+    for (const auto severity : {Finding::Error, Finding::Warning})
+        for (const auto &finding : findings)
+            if (finding.severity == severity)
+                return finding.title;
+    return {};
+}
+
+} // namespace
+
+Backend::Backend(Meter *meter, SpeakerTest *speakerTest, QObject *parent)
+    : QObject(parent), m_meter(meter), m_speakerTest(speakerTest) {
     connect(&m_watcher, &QFutureWatcher<Snapshot>::finished, this, &Backend::collected);
 
     // Bursts of PipeWire events (a device appearing brings a dozen) collapse
@@ -31,6 +62,8 @@ Backend::Backend(Meter *meter, QObject *parent) : QObject(parent), m_meter(meter
 
     if (m_meter)
         connect(m_meter, &Meter::resultChanged, this, &Backend::changed);
+    if (m_speakerTest)
+        connect(m_speakerTest, &SpeakerTest::changed, this, &Backend::changed);
     refresh();
 }
 
@@ -71,7 +104,9 @@ QList<Finding> Backend::meterFindings(bool running, bool heard, bool silent, con
     if (!error.isEmpty())
         return {Finding{"signal", Finding::Error, tr("The microphone can't be recorded"), error,
                         tr("Restart audio"),
-                        {"systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"}}};
+                        {"systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"}, false,
+                        {tr("A Bluetooth headset: switch it off and on again, or pick another microphone above."),
+                         tr("Click Restart audio, then test again (Space).")}}};
     if (silent)
         return {Finding{"signal", Finding::Error, tr("The microphone hears almost nothing"),
                         tr("Everything above looks fine, but no sound arrives."),
@@ -89,6 +124,40 @@ QList<Finding> Backend::meterFindings(bool running, bool heard, bool silent, con
     return {};
 }
 
+QList<Finding> Backend::speakerFindings(bool running, bool asking, const QString &result, const QString &error) {
+    const QStringList notHeardSteps{
+        tr("Check the volume keys, and that headphones aren't plugged in when you expect the speakers."),
+        tr("Pick another output above, if you have one, and play the sound again."),
+        tr("Click Restart audio, then play the sound again."),
+        tr("Still nothing: save your work and restart the computer, which resets a stuck sound driver."),
+    };
+    if (!error.isEmpty())
+        return {Finding{"out-test", Finding::Error, tr("The output can't play sound"), error, tr("Restart audio"),
+                        Probe::restartAudio, false, notHeardSteps.mid(1)}};
+    if (result == "stalled")
+        return {Finding{"out-test", Finding::Error, tr("The sound never left the computer"),
+                        tr("The audio server didn't take the test sound, so nothing is driving the output."),
+                        tr("Restart audio"), Probe::restartAudio, false, notHeardSteps.mid(1)}};
+    if (result == "notHeard")
+        return {Finding{"out-test", Finding::Error, tr("You didn't hear the test sound"),
+                        tr("Everything above looks fine, but no sound reached you."), tr("Restart audio"),
+                        Probe::restartAudio, false, notHeardSteps}};
+    if (result == "heard")
+        return {Finding{"out-test", Finding::Ok, tr("Sound is coming out"), tr("You heard the test sound.")}};
+    if (asking)
+        return {Finding{"out-test", Finding::Info, tr("Did you hear the sound?"),
+                        tr("Answer below, so the check knows.")}};
+    if (running)
+        return {Finding{"out-test", Finding::Info, tr("Playing…"), tr("Listen for a chime.")}};
+    return {};
+}
+
+bool Backend::isSafeFix(const Finding &finding) {
+    static const QStringList unsafe{"systemctl", "pkexec", "kill"};
+    return finding.severity >= Finding::Warning && !finding.confirm && !finding.fix.isEmpty() &&
+           !unsafe.contains(finding.fix.first());
+}
+
 QList<Finding> Backend::allFindings() const {
     QList<Finding> findings = m_diagnosis.findings;
     if (m_meter)
@@ -96,39 +165,36 @@ QList<Finding> Backend::allFindings() const {
     return findings;
 }
 
-QVariantList Backend::findings() const {
-    // Problems first, so the window opens on what needs doing.
-    QList<Finding> findings = allFindings();
-    std::stable_sort(findings.begin(), findings.end(),
-                     [](const Finding &a, const Finding &b) { return a.severity > b.severity; });
-    QVariantList list;
-    for (const auto &finding : findings)
-        list << finding.toVariant();
-    return list;
+QList<Finding> Backend::allOutputFindings() const {
+    QList<Finding> findings = m_diagnosis.outputFindings;
+    if (m_speakerTest)
+        findings += speakerFindings(m_speakerTest->running(), m_speakerTest->asking(), m_speakerTest->result(),
+                                    m_speakerTest->error());
+    return findings;
 }
 
-QString Backend::status() const {
-    if (!m_ready)
-        return "checking";
-    Finding::Severity worst = Finding::Ok;
-    for (const auto &finding : allFindings())
-        worst = std::max(worst, finding.severity);
-    return worst == Finding::Error ? "error" : worst == Finding::Warning ? "warning" : "ok";
-}
+QVariantList Backend::findings() const { return sorted(allFindings()); }
+QVariantList Backend::outputFindings() const { return sorted(allOutputFindings()); }
+
+QString Backend::status() const { return m_ready ? statusOf(allFindings()) : "checking"; }
+QString Backend::outputStatus() const { return m_ready ? statusOf(allOutputFindings()) : "checking"; }
 
 QString Backend::headline() const {
     if (!m_ready)
         return tr("Checking your microphone…");
-    const auto findings = allFindings();
-    for (const auto severity : {Finding::Error, Finding::Warning})
-        for (const auto &finding : findings)
-            if (finding.severity == severity)
-                return finding.title;
-    return tr("Your microphone is ready");
+    const QString title = worstTitle(allFindings());
+    return title.isEmpty() ? tr("Your microphone is ready") : title;
+}
+
+QString Backend::outputHeadline() const {
+    if (!m_ready)
+        return tr("Checking your speakers…");
+    const QString title = worstTitle(allOutputFindings());
+    return title.isEmpty() ? tr("Your sound output is ready") : title;
 }
 
 void Backend::fix(const QString &id) {
-    for (const auto &finding : allFindings())
+    for (const auto &finding : allFindings() + allOutputFindings())
         if (finding.id == id && !finding.fix.isEmpty()) {
             runFix(finding.fix);
             return;
@@ -137,14 +203,14 @@ void Backend::fix(const QString &id) {
 
 // Fixes that only change PipeWire settings. Stopping another program or
 // restarting the audio server always waits for the user to ask.
-void Backend::fixAll() {
-    for (const auto &finding : allFindings())
-        if (finding.severity >= Finding::Warning && !finding.confirm && !finding.fix.isEmpty() &&
-            finding.fix.first() != "systemctl")
+void Backend::fixAll(const QString &side) {
+    for (const auto &finding : side == "output" ? allOutputFindings() : allFindings())
+        if (isSafeFix(finding))
             runFix(finding.fix);
 }
 
 void Backend::setDefaultSource(const QString &name) { runFix({"pactl", "set-default-source", name}); }
+void Backend::setDefaultSink(const QString &name) { runFix({"pactl", "set-default-sink", name}); }
 
 void Backend::runFix(const QStringList &command) {
     auto *process = new QProcess(this);
@@ -161,7 +227,8 @@ void Backend::runFix(const QStringList &command) {
             emit messageChanged();
         }
         // The audio server needs a moment to come back after a restart.
-        QTimer::singleShot(command.first() == "systemctl" ? 1500 : 100, this, &Backend::refresh);
+        QTimer::singleShot(command.first() == "systemctl" || command.first() == "pkexec" ? 1500 : 100, this,
+                           &Backend::refresh);
     });
     connect(process, &QProcess::errorOccurred, this, [this, process, command](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart)

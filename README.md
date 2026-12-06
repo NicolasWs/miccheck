@@ -24,23 +24,43 @@ It checks:
 It also lists which applications are recording right now and from which
 microphone.
 
+The **Speakers** tab does the same for what you hear:
+
+- **No output**, a null sink as the default, or the default set to Asahi's
+  raw speaker amplifiers (which skip the speaker DSP)
+- **Muted** or near-zero volume, on the output or on one application
+- **Headphones selected with nothing plugged in**, with a switch to the
+  speakers
+- **Bluetooth**: a headset switched off, transport errors, or stuck in call
+  mode (phone-quality mono) when nothing uses its microphone
+- **A dead sound path**: a filter chain, such as the MacBook speaker DSP,
+  playing into a device PipeWire no longer has, or a card whose profile
+  promises outputs PipeWire never created
+- **Speaker protection**: on Asahi Macs, `speakersafetyd` not running, which
+  keeps the built-in speakers silent
+- **A live test**: a chime on the left, then on the right. It tells when the
+  audio server never takes the sound, then asks whether you heard it
+
 ## Shortcuts
 
 | Key   | Action                                  |
 |-------|-----------------------------------------|
 | Space | Start or stop the sound test            |
+| 1 / 2 | Microphone or speakers                  |
+| Y / N | Answer whether you heard the chime      |
 | F     | Fix everything that can be fixed safely |
 | R     | Check again                             |
 | ?     | Show or hide shortcuts                  |
 | Q     | Quit                                    |
 
 "Fix all" only changes PipeWire settings. Stopping another program or
-restarting the audio server always waits for you to click it.
+restarting the audio server always waits for you to click it, and so does
+anything that asks for your password (starting `speakersafetyd`).
 
 ## Commands
 
 ```sh
-miccheck check          # diagnose once; exit 1 if something stops the microphone
+miccheck check          # diagnose once; exit 1 if something stops the microphone or the sound
 miccheck check --json   # the same, for scripts and agents
 miccheck watch          # notify when an app starts recording while the mic is broken
 ```
